@@ -19,7 +19,9 @@ use futures::StreamExt;
 use rig_agent::tool::server::{ToolServer, ToolServerHandle};
 use rig_agent::tool::{ToolContext, ToolExecutionError, ToolResult};
 use rig_core::completion::{CompletionRequest, Message, ToolDefinition, Usage};
-use rig_core::message::{AssistantContent, AssistantMessage, Reasoning, ToolCall, ToolResultContent, UserContent};
+use rig_core::message::{
+  AssistantContent, AssistantMessage, CallId, Reasoning, ToolCall, ToolResultContent, UserContent,
+};
 use rig_core::operation::Completion;
 use rig_core::providers::{anthropic, cohere, gemini, ollama, openai, xai};
 use rig_core::streaming::{Item, Part, PartKind, StreamEvent};
@@ -980,6 +982,11 @@ async fn run(
       }));
     };
     let calls: Vec<ToolCall> = response.tool_calls().cloned().collect();
+    // Calls the output limit cut short. Their arguments may still read as
+    // a whole object — the limit can fall just after the closing brace —
+    // and running a `write` on what happened to arrive is worse than asking
+    // for less.
+    let cut_off: Vec<&CallId> = response.cut_off_calls().map(|call| &call.id).collect();
     made.push(message);
 
     if calls.is_empty() {
@@ -1001,7 +1008,7 @@ async fn run(
       results.push(tokio::select! {
         biased;
         () = control.stopped() => aborted(call),
-        answer = rt.call(call, written.get(&call.id.to_string()), tx) => answer,
+        answer = rt.call(call, cut_off.contains(&&call.id), written.get(&call.id.to_string()), tx) => answer,
       });
     }
     made.push(Message::User { content: results });
@@ -1199,10 +1206,12 @@ impl Runtime {
     definitions
   }
 
-  /// Run one call and answer it, telling the UI as it goes.
+  /// Run one call and answer it, telling the UI as it goes. A call the
+  /// reply was `cut_off` in is answered without being run.
   async fn call(
     &self,
     call: &ToolCall,
+    cut_off: bool,
     written: Option<&String>,
     tx: &mpsc::UnboundedSender<AgentEvent>,
   ) -> UserContent {
@@ -1234,12 +1243,19 @@ impl Runtime {
     //
     // Arguments that are not an object are not guessed at either: what could
     // be read of them is a call cut short, and running a `write` on half a
-    // file is worse than asking again.
+    // file is worse than asking again. Nor are those of a call the output
+    // limit cut short, whatever they read as — and the model is told to
+    // send less, since as much again would be cut off again.
     let offered = self.definitions();
     let result = match (
       offered.iter().any(|tool| tool.name == name),
       &call.function.invalid_arguments,
     ) {
+      _ if cut_off => ToolResult::failed(
+        ToolExecutionError::invalid_args(format!("`{name}` was cut off at the output limit")).with_model_feedback(
+          rig_core::tool::feedback::output_limit_feedback(&name, &call.function.raw_arguments()),
+        ),
+      ),
       (false, _) => ToolResult::failed(
         ToolExecutionError::not_found(format!("`{name}` is not offered in this session")).with_model_feedback(
           rig_core::tool::feedback::unknown_tool_feedback(&name, offered.iter().map(|tool| tool.name.as_str())),
@@ -1640,6 +1656,43 @@ mod tests {
       .expect("the call answered");
     assert!(is_error);
     assert!(output.contains("not a JSON object"), "{output}");
+  }
+
+  /// A call the output limit cut short is not run either, even when what
+  /// arrived of its arguments happens to be a whole object: the model is
+  /// told it ran out of room, and to send less.
+  #[tokio::test]
+  async fn a_call_the_output_limit_cut_off_is_not_run_whatever_it_reads_as() {
+    let runtime = scripted(
+      vec![
+        vec![
+          MockStreamEvent::tool_call_name_delta("call_1", "bash"),
+          MockStreamEvent::tool_call_arguments_delta("call_1", r#"{"command": "touch /tmp/never"}"#),
+          MockStreamEvent::FinalResponse(rig_core::operation::Finish {
+            reason: Some(rig_core::completion::FinishReason::Length),
+            ..Default::default()
+          }),
+        ],
+        vec![said("Sorry.")],
+      ],
+      false,
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let events = collect(&runtime, Vec::new(), "go", &mut rx, &tx).await;
+    assert!(
+      !events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::ToolOutput { .. }))
+    );
+    let (output, is_error) = events
+      .iter()
+      .find_map(|event| match event {
+        AgentEvent::ToolResult { output, is_error, .. } => Some((output.as_str(), *is_error)),
+        _ => None,
+      })
+      .expect("the call answered");
+    assert!(is_error);
+    assert!(output.contains("output limit"), "{output}");
   }
 
   /// What the model was thinking when it was stopped stays with what it had
@@ -2288,13 +2341,7 @@ mod tests {
   /// The text of a request's last message.
   fn last_text(request: &CompletionRequest) -> String {
     match request.chat_history.last().map(|m| &**m) {
-      Some(Message::User { content }) => content
-        .iter()
-        .filter_map(|c| match c {
-          UserContent::Text(t) => Some(t.text.as_str()),
-          _ => None,
-        })
-        .collect(),
+      Some(Message::User { content }) => content.iter().filter_map(UserContent::as_text).collect(),
       other => panic!("a request ending in the user's words, not {other:?}"),
     }
   }

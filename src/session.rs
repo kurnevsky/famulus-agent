@@ -238,13 +238,7 @@ pub fn user_text(message: &Message) -> Option<String> {
     return None;
   }
   let attachments = content.iter().any(|c| matches!(c, UserContent::Image(_)));
-  let mut text: Vec<&str> = content
-    .iter()
-    .filter_map(|c| match c {
-      UserContent::Text(t) => Some(t.text.as_str()),
-      _ => None,
-    })
-    .collect();
+  let mut text: Vec<&str> = content.iter().filter_map(UserContent::as_text).collect();
   if attachments {
     text.truncate(1);
   }
@@ -256,18 +250,7 @@ pub fn user_text(message: &Message) -> Option<String> {
 
 /// The calls every tool result in a message answers.
 fn call_ids(message: &Message) -> impl Iterator<Item = String> + '_ {
-  let content = match message {
-    Message::User { content } => Some(content),
-    _ => None,
-  };
-  content
-    .into_iter()
-    .flatten()
-    .filter_map(|c| match c {
-      UserContent::ToolResult(result) => Some(result),
-      _ => None,
-    })
-    .map(|result| result.call.to_string())
+  message.results().map(|result| result.call.to_string())
 }
 
 /// Write the session file at `path` again without the entries in `gone`, and

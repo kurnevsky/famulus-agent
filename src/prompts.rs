@@ -447,13 +447,7 @@ mod tests {
     let Message::User { content } = &messages[0] else {
       panic!("the user first: {messages:?}")
     };
-    let texts: Vec<&str> = content
-      .iter()
-      .filter_map(|c| match c {
-        UserContent::Text(t) => Some(t.text.as_str()),
-        _ => None,
-      })
-      .collect();
+    let texts: Vec<&str> = content.iter().filter_map(UserContent::as_text).collect();
     assert_eq!(
       texts,
       [

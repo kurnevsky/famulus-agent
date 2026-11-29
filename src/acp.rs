@@ -1263,15 +1263,8 @@ fn replay(session: &Session, cwd: &Path) -> Vec<SessionUpdate> {
   let history = session.transcript(session.leaf());
   let results: HashMap<String, (String, Vec<Vec<u8>>)> = history
     .iter()
-    .filter_map(|message| match message {
-      Message::User { content } => Some(content),
-      _ => None,
-    })
-    .flatten()
-    .filter_map(|content| match content {
-      UserContent::ToolResult(result) => Some((result.call.to_string(), crate::images::split(&result.content))),
-      _ => None,
-    })
+    .flat_map(Message::results)
+    .map(|result| (result.call.to_string(), crate::images::split(&result.content)))
     .collect();
 
   let mut updates = Vec::new();

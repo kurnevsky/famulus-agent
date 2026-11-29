@@ -4947,15 +4947,9 @@ impl<'a> Results<'a> {
   fn collect(history: &'a [Message]) -> Self {
     let mut results = Vec::new();
     let mut by_id = HashMap::new();
-    for message in history {
-      let Message::User { content } = message else { continue };
-      for result in content.iter().filter_map(|c| match c {
-        UserContent::ToolResult(result) => Some(result),
-        _ => None,
-      }) {
-        by_id.insert(result.call.to_string(), results.len());
-        results.push(result);
-      }
+    for result in history.iter().flat_map(Message::results) {
+      by_id.insert(result.call.to_string(), results.len());
+      results.push(result);
     }
     Self { results, by_id }
   }

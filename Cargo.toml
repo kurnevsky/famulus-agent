@@ -112,13 +112,13 @@ lang-yaml = ["syntax", "dep:tree-sitter-yaml"]
 lang-zig = ["syntax", "dep:tree-sitter-zig"]
 
 [dependencies]
-agent-client-protocol = { version = "5.2", features = ["stdio"], optional = true }
-anyhow = "1.0.104"
+agent-client-protocol = { version = "5.6", features = ["stdio"], optional = true }
+anyhow = "1.0.105"
 # The shape rmcp gives the store an OAuth login is kept in.
 async-trait = { version = "0.1.92", optional = true }
 base64 = "0.23.1"
 chrono = { version = "0.4.45", features = ["serde"] }
-clap = { version = "4.6.7", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 futures = "0.3.34"
 # Only to name the headers an MCP endpoint is called with; already in the tree.
 http = { version = "1", optional = true }
@@ -131,7 +131,7 @@ nucleo-matcher = "0.3.1"
 oo7 = { version = "0.7", optional = true }
 # PDFs `read` is given, turned into Markdown. Without its OCR features: a
 # scanned page is reported as having no text rather than read from pixels.
-pdf-inspector = "1.25"
+pdf-inspector = "1.27"
 # `serde` for the colours `theme.toml` names, read the way ratatui spells them.
 ratatui = { version = "0.30", features = ["serde"] }
 # Images in the transcript drawn by the terminal itself — kitty, sixel or
@@ -147,8 +147,8 @@ ratatui-image = { version = "=12.0.0-rc.3", default-features = false, features =
 # the browser comes back to; both already in the tree through rmcp.
 reqwest = { version = "0.13", default-features = false, optional = true }
 ratatui-textarea = "0.9"
-rig-agent = "0.46"
-rig-core = { version = "0.46", features = ["reqwest"] }
+rig-agent = "0.47"
+rig-core = { version = "0.47", features = ["reqwest"] }
 rmcp = { version = "3", features = [
   "client",
   "transport-child-process",
@@ -168,14 +168,14 @@ tokio = { version = "1.54.1", features = ["full"] }
 tree-sitter = { version = "0.27", optional = true }
 tree-sitter-bash = { version = "0.25", optional = true }
 tree-sitter-c = { version = "0.24", optional = true }
-tree-sitter-c-sharp = { version = "0.23", optional = true }
+tree-sitter-c-sharp = { version = "0.24", optional = true }
 tree-sitter-cmake = { version = "0.7", optional = true }
 tree-sitter-cpp = { version = "0.23", optional = true }
 tree-sitter-css = { version = "0.25", optional = true }
 tree-sitter-dart = { version = "0.3", optional = true }
 tree-sitter-diff = { version = "0.1", optional = true }
 tree-sitter-elixir = { version = "0.3", optional = true }
-tree-sitter-erlang = { version = "0.21", optional = true }
+tree-sitter-erlang = { version = "0.22", optional = true }
 tree-sitter-fortran = { version = "0.6", optional = true }
 tree-sitter-gleam = { version = "1.0", optional = true }
 tree-sitter-go = { version = "0.25", optional = true }
@@ -213,8 +213,8 @@ tree-sitter-zig = { version = "1.1", optional = true }
 unicode-normalization = "0.1.26"
 unicode-width = "0.2"
 url = { version = "2", optional = true }
-uuid = { version = "1.29.0", features = ["v4"] }
+uuid = { version = "1.29.3", features = ["v4"] }
 
 # The scripted model the run loop is tested against.
 [dev-dependencies]
-rig-core = { version = "0.46", features = ["test-utils"] }
+rig-core = { version = "0.47", features = ["test-utils"] }

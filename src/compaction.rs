@@ -13,6 +13,7 @@
 
 use crate::agent::Runtime;
 use rig_core::completion::Message;
+use rig_core::json_utils::json_len;
 use rig_core::message::{AssistantContent, AssistantMessage, ToolResultContent, UserContent};
 
 #[derive(Clone, Copy, Debug)]
@@ -200,9 +201,7 @@ fn message_chars(message: &Message) -> usize {
       .iter()
       .map(|c| match c {
         AssistantContent::Text(t) => t.text.len(),
-        AssistantContent::ToolCall(call) => {
-          call.function.name.len() + call.function.arguments_value().to_string().len()
-        }
+        AssistantContent::ToolCall(call) => call.function.name.len() + json_len(&call.function.arguments),
         AssistantContent::Reasoning(r) => r.text.len(),
         AssistantContent::Image(_) => ESTIMATED_IMAGE_CHARS,
         _ => 0,
@@ -214,7 +213,7 @@ fn message_chars(message: &Message) -> usize {
 fn tool_result_chars(content: &ToolResultContent) -> usize {
   match content {
     ToolResultContent::Text(t) => t.text.len(),
-    ToolResultContent::Json { value } => value.to_string().len(),
+    ToolResultContent::Json { value } => json_len(value),
     ToolResultContent::Image(_) => ESTIMATED_IMAGE_CHARS,
   }
 }
@@ -320,30 +319,19 @@ pub fn serialize(messages: &[Message]) -> String {
     match message {
       Message::System { .. } => {}
       Message::User { content } => {
-        let text: Vec<&str> = content
-          .iter()
-          .filter_map(|c| {
-            if let UserContent::Text(t) = c {
-              Some(t.text.as_str())
-            } else {
-              None
-            }
-          })
-          .collect();
+        let text: Vec<&str> = content.iter().filter_map(UserContent::as_text).collect();
         if !text.is_empty() {
           parts.push(format!("[User]: {}", text.join("\n")));
         }
-        for c in content {
-          if let UserContent::ToolResult(result) = c {
-            let text: String = result
-              .content
-              .iter()
-              .filter_map(|c| c.as_text())
-              .collect::<Vec<_>>()
-              .join("\n");
-            if !text.is_empty() {
-              parts.push(format!("[Tool result]: {}", truncate_for_summary(&text)));
-            }
+        for result in message.results() {
+          let text: String = result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+          if !text.is_empty() {
+            parts.push(format!("[Tool result]: {}", truncate_for_summary(&text)));
           }
         }
       }
