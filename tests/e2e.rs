@@ -451,6 +451,9 @@ REVIEW = {
 }
 RECAP = {"name": "recap", "description": "Say where things stand."}
 COMPLETES = "completes" in sys.argv[1:]
+# Speaking the protocol's later version, where a server that needs the user
+# answers the call with what it wants, and is called again with the answers.
+ROUNDS = "rounds" in sys.argv[1:]
 
 def completed(ref, argument, context):
     if ref.get("type") == "ref/resource":
@@ -489,7 +492,10 @@ while True:
         if COMPLETES:
             capabilities["completions"] = {}
         result = {
-            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+            # Otherwise the last version in which a server may stop a call to
+            # ask the client something, which is how `book` asks then; on a
+            # later one the client turns the question away unheard.
+            "protocolVersion": params["protocolVersion"] if ROUNDS else "2025-11-25",
             "capabilities": capabilities,
             "serverInfo": {"name": "mock-weather", "version": "1"},
         }
@@ -514,7 +520,17 @@ while True:
         result = {"contents": [{"uri": NOTE["uri"], "mimeType": "text/plain", "text": "Buy milk."}]}
     elif method == "tools/call":
         arguments = params.get("arguments") or {}
-        if params.get("name") == "book":
+        if params.get("name") == "book" and ROUNDS:
+            given = params.get("inputResponses")
+            if given is None:
+                send({"id": message["id"], "result": {
+                    "resultType": "input_required",
+                    "inputRequests": {"seats": {"method": "elicitation/create", "params": FORM}},
+                    "requestState": "booking-1",
+                }})
+                continue
+            answer = json.dumps({"given": given["seats"], "state": params.get("requestState")})
+        elif params.get("name") == "book":
             if not asks:
                 answer = "this client cannot be asked anything"
             else:
@@ -3163,6 +3179,59 @@ fn a_server_asks_the_user_in_a_form_and_gets_what_they_answered() {
   assert!(provider.sent(r#"\"action\": \"accept\""#), "accepted");
   assert!(provider.sent(r#"\"seats\": 3"#), "a number");
   assert!(provider.sent(r#"\"window\": true"#), "a boolean");
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On the protocol's later version a server cannot stop a call to ask; it
+/// answers the call with the form instead, and is called again with what the
+/// user said and the state it asked to have back. The user sees the same form.
+#[test]
+#[cfg(feature = "mcp")]
+fn a_server_asks_between_tries_at_a_call_and_is_called_again_with_the_answer() {
+  if !have_tmux() || !have_python() {
+    return;
+  }
+  let dir = scratch("mcp-rounds");
+  let server = dir.join("server.py");
+  std::fs::write(&server, MCP_SERVER).expect("a server to run");
+  let config = dir.join("mcp.toml");
+  std::fs::write(
+    &config,
+    format!(
+      "[booking]\ncommand = \"python3 '{}' rounds\"\ntimeout = 60\ntools = [\"book\"]\n",
+      server.display()
+    ),
+  )
+  .expect("a config to read");
+
+  let provider = Provider::start(vec![
+    Turn::Call {
+      say: "Booking. ",
+      tool: "book",
+      args: serde_json::json!({}),
+    },
+    Turn::Say("Booked."),
+  ]);
+  let term = Term::start(
+    "mcp-rounds",
+    &provider,
+    &["--no-session", "--mcp-config", &shell(&config)],
+  );
+  term.wait_for("MCP booking: 1 tool");
+  term.submit("book me in");
+
+  let screen = term.wait_for("booking is asking");
+  assert!(screen.contains("How many seats, and where?"), "{screen}");
+  term.type_in("2");
+  term.type_in("Enter");
+  term.type_in("Enter");
+  term.wait_for("Review your answers");
+  term.type_in("Enter");
+  term.wait_for("Booked.");
+
+  assert!(provider.sent(r#"\"action\": \"accept\""#), "accepted");
+  assert!(provider.sent(r#"\"seats\": 2"#), "what was typed");
+  assert!(provider.sent(r#"\"state\": \"booking-1\""#), "the state, as it was");
   let _ = std::fs::remove_dir_all(&dir);
 }
 

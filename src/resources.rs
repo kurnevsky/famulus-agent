@@ -16,11 +16,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rmcp::ServiceError;
-use rmcp::model::{ReadResourceRequestParams, Resource, ResourceContents, ResourceTemplate};
+use rmcp::model::{ReadResourceRequestParams, ReadResourceResponse, Resource, ResourceContents, ResourceTemplate};
 use rmcp::service::ServerSink;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::elicit::{Round, rounds};
 use crate::mcp::Catalog;
 use crate::tools::{ToolError, read_image, tool_args};
 
@@ -299,13 +300,27 @@ impl Tool for ReadResource {
   }
 
   async fn call(&self, _ctx: &mut ToolContext, args: ReadArgs) -> Result<Vec<ToolResultContent>, ToolError> {
-    let (peer, timeout) = self
+    let (peer, timeout, asker) = self
       .catalog
       .resource_peer(&args.server)
       .ok_or_else(|| unknown(&args.server, self.catalog.resources().keys()))?;
-    let read = bounded(timeout, peer.read_resource(ReadResourceRequestParams::new(&args.uri)))
-      .await
-      .map_err(|err| ToolError::new(format!("{}: {err}", args.uri)))?;
+    // Each try given its own time, as the user filling in a form is not the
+    // server being slow.
+    let read = rounds(&asker, |answers, state| {
+      let mut asked = ReadResourceRequestParams::new(&args.uri);
+      asked.input_responses = answers;
+      asked.request_state = state;
+      let read = bounded(timeout, peer.read_resource_once(asked));
+      async move {
+        match read.await? {
+          ReadResourceResponse::Complete(read) => Ok(Round::Done(read)),
+          ReadResourceResponse::InputRequired(asked) => Ok(Round::Asks(asked)),
+          _ => Err(ServiceError::UnexpectedResponse),
+        }
+      }
+    })
+    .await
+    .map_err(|err| ToolError::new(format!("{}: {err}", args.uri)))?;
     if read.contents.is_empty() {
       return Ok(vec![ToolResultContent::text(format!("{}: empty", args.uri))]);
     }

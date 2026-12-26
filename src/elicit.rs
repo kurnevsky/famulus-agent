@@ -8,6 +8,12 @@
 //! is not one, or a required field left blank, is said above the form rather
 //! than sent for the server to refuse.
 //!
+//! The form comes one of two ways, depending on the version of the protocol
+//! the server speaks: as a request of its own in the middle of the call, or as
+//! the call's answer — what the server needs before it will go on — with the
+//! call sent again carrying what the user said. Either way the user sees the
+//! same form.
+//!
 //! Served to an editor, the user is in the editor rather than here: when it
 //! says it can draw a form, the form goes to it as it came, and its answer
 //! comes back the same way.
@@ -16,18 +22,21 @@
 //! no, since a terminal cannot be relied on to open one.
 
 use std::borrow::Cow;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 
 use ratatui::crossterm::event::KeyEvent;
 use ratatui::style::Style;
 use ratatui::text::Line;
+use rmcp::ServiceError;
 use rmcp::model::{
-  ClientCapabilities, ClientConfig, ConstTitle, ElicitRequestParams, ElicitResult, ElicitationAction,
-  ElicitationCapability, ElicitationSchema, EnumSchema, ErrorData, FormElicitationCapability, Implementation,
-  MultiSelectEnumSchema, PrimitiveSchemaDefinition, ProgressNotificationParam, PromptArgument, SingleSelectEnumSchema,
-  StringSchema,
+  ClientCapabilities, ClientConfig, ConstTitle, DEFAULT_MRTR_MAX_ROUNDS, ElicitRequestParams, ElicitResult,
+  ElicitationAction, ElicitationCapability, ElicitationSchema, EnumSchema, ErrorData, FormElicitationCapability,
+  Implementation, InputRequest, InputRequests, InputRequiredResult, InputResponses, MultiSelectEnumSchema,
+  PrimitiveSchemaDefinition, ProgressNotificationParam, PromptArgument, SingleSelectEnumSchema, StringSchema,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleClient};
 use serde_json::{Map, Value};
@@ -49,27 +58,7 @@ impl rmcp::ClientHandler for crate::mcp::Watch {
     request: ElicitRequestParams,
     _context: RequestContext<RoleClient>,
   ) -> Result<ElicitResult, ErrorData> {
-    let ElicitRequestParams::FormElicitationParams {
-      message,
-      requested_schema,
-      ..
-    } = request
-    else {
-      return Ok(ElicitResult::new(ElicitationAction::Decline));
-    };
-    if let Some(forward) = self.host.forward() {
-      return Ok(forward(self.server.clone(), message, requested_schema).await);
-    }
-    let form = Form::new(&self.server, message, &requested_schema);
-    // Put away unanswered — the run was stopped — is the user walking away,
-    // which the protocol has its own word for.
-    Ok(
-      self
-        .host
-        .show(form)
-        .await
-        .unwrap_or_else(|| ElicitResult::new(ElicitationAction::Cancel)),
-    )
+    Ok(self.asker().answer(request).await)
   }
 
   async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
@@ -99,6 +88,130 @@ impl rmcp::ClientHandler for crate::mcp::Watch {
       Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
     )
   }
+}
+
+// ---------------------------------------------------------------- asking
+
+/// Who puts what one server asks to the user: in the server's name, through
+/// the `host` the user is behind.
+#[derive(Clone)]
+pub struct Asker {
+  server: String,
+  host: crate::modal::Host,
+}
+
+impl crate::mcp::Watch {
+  /// Whoever answers what this server asks.
+  pub fn asker(&self) -> Asker {
+    Asker::new(&self.server, self.host.clone())
+  }
+}
+
+impl Asker {
+  /// What `server` asks, put to the user through `host`.
+  pub fn new(server: &str, host: crate::modal::Host) -> Self {
+    Self {
+      server: server.to_string(),
+      host,
+    }
+  }
+
+  /// What the user says to `request`. Only a form is put to them; anything
+  /// else is declined, which leaves the server to go on without.
+  pub async fn answer(&self, request: ElicitRequestParams) -> ElicitResult {
+    let ElicitRequestParams::FormElicitationParams {
+      message,
+      requested_schema,
+      ..
+    } = request
+    else {
+      return ElicitResult::new(ElicitationAction::Decline);
+    };
+    if let Some(forward) = self.host.forward() {
+      return forward(self.server.clone(), message, requested_schema).await;
+    }
+    let form = Form::new(&self.server, message, &requested_schema);
+    // Put away unanswered — the run was stopped — is the user walking away,
+    // which the protocol has its own word for.
+    self
+      .host
+      .show(form)
+      .await
+      .unwrap_or_else(|| ElicitResult::new(ElicitationAction::Cancel))
+  }
+
+  /// Answers to everything a server asked before it would go on, each under
+  /// the key it was asked under, asked one after another so the user is
+  /// never shown two forms at once.
+  async fn fulfil(&self, requests: InputRequests) -> Result<InputResponses, ServiceError> {
+    let mut answers = InputResponses::new();
+    for (key, request) in requests {
+      // The model, or folders to work in: neither was offered when the
+      // server came up, and one that asks anyway has nothing to go on with.
+      let InputRequest::Elicitation(request) = request else {
+        return Err(ServiceError::McpError(ErrorData::invalid_request(
+          format!(
+            "{} asked for something other than a form, which is all this client answers",
+            self.server
+          ),
+          None,
+        )));
+      };
+      let answer = serde_json::to_value(self.answer(request.params).await)
+        .map_err(|err| ServiceError::McpError(ErrorData::internal_error(err.to_string(), None)))?;
+      answers.insert(key, answer);
+    }
+    Ok(answers)
+  }
+}
+
+/// What one try at a request came back with: what it was for, or what the
+/// server wants first.
+#[derive(Debug)]
+pub enum Round<T> {
+  Done(T),
+  Asks(InputRequiredResult),
+}
+
+/// Send a request, and send it again with the answers to whatever the server
+/// asks before it will say what came of it, until it does. `send` is given
+/// what to send with it each time: the answers, and the state the server
+/// asked to have back as it was — both `None` the first time.
+///
+/// A server can also ask only to be tried again, to shed load; it is, a
+/// little later each time. Either way it gets so many tries and no more, so
+/// one that never answers does not hold the call forever.
+pub async fn rounds<T, F, Fut>(asker: &Asker, mut send: F) -> Result<T, ServiceError>
+where
+  F: FnMut(Option<InputResponses>, Option<String>) -> Fut,
+  Fut: Future<Output = Result<Round<T>, ServiceError>>,
+{
+  let (mut answers, mut state) = (None, None);
+  let mut waits = 0;
+  for round in 1..=DEFAULT_MRTR_MAX_ROUNDS {
+    let asked = match send(answers.take(), state.take()).await? {
+      Round::Done(done) => return Ok(done),
+      Round::Asks(asked) => asked,
+    };
+    let requests = asked.input_requests.unwrap_or_default();
+    if requests.is_empty() && asked.request_state.is_none() {
+      return Err(ServiceError::UnexpectedResponse);
+    }
+    if round == DEFAULT_MRTR_MAX_ROUNDS {
+      break;
+    }
+    if requests.is_empty() {
+      tokio::time::sleep(Duration::from_millis((50 << waits).min(250))).await;
+      waits = (waits + 1).min(3);
+    } else {
+      waits = 0;
+      answers = Some(asker.fulfil(requests).await?);
+    }
+    state = asked.request_state;
+  }
+  Err(ServiceError::InputRequiredRoundsExceeded {
+    max_rounds: DEFAULT_MRTR_MAX_ROUNDS,
+  })
 }
 
 // ---------------------------------------------------------------- the form
@@ -597,5 +710,88 @@ mod tests {
     type_in(&mut form, "me");
     let result = press(&mut form, KeyCode::Enter).expect("answered");
     assert_eq!(result.content, Some(serde_json::json!({ "who": "me" })));
+  }
+
+  // ------------------------------------------------------------ rounds
+
+  /// Someone to ask with no one at the other end: a form put to them is put
+  /// away unanswered, which the server is told is the user walking away.
+  fn nobody() -> Asker {
+    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    Asker {
+      server: "srv".into(),
+      host: crate::modal::Host::new(tx),
+    }
+  }
+
+  /// The server wanting the answers to `requests`, and `state` back.
+  fn asks(requests: serde_json::Value, state: Option<&str>) -> Round<&'static str> {
+    let requests: InputRequests = serde_json::from_value(requests).expect("requests");
+    Round::Asks(InputRequiredResult::new(Some(requests), state.map(str::to_string)))
+  }
+
+  fn seats() -> serde_json::Value {
+    serde_json::json!({ "seats": { "method": "elicitation/create", "params": {
+      "mode": "form",
+      "message": "How many?",
+      "requestedSchema": { "type": "object", "properties": { "n": { "type": "integer" } } },
+    }}})
+  }
+
+  #[tokio::test]
+  async fn what_a_server_asks_between_tries_is_answered_and_its_state_handed_back() {
+    let mut sent = Vec::new();
+    let done = rounds(&nobody(), |answers, state| {
+      sent.push((answers.clone(), state.clone()));
+      let round = match sent.len() {
+        1 => asks(seats(), Some("one")),
+        _ => Round::Done("booked"),
+      };
+      async move { Ok(round) }
+    })
+    .await
+    .expect("answered");
+    assert_eq!(done, "booked");
+    assert_eq!(sent[0], (None, None), "nothing to send with it at first");
+    let (answers, state) = &sent[1];
+    assert_eq!(answers.as_ref().expect("answers")["seats"]["action"], "cancel");
+    assert_eq!(state.as_deref(), Some("one"), "as it was");
+  }
+
+  #[tokio::test]
+  async fn a_server_that_never_stops_asking_is_given_up_on() {
+    let mut tries = 0;
+    let err = rounds(&nobody(), |_, _| {
+      tries += 1;
+      async { Ok(asks(seats(), None)) }
+    })
+    .await
+    .expect_err("never answered");
+    assert!(matches!(err, ServiceError::InputRequiredRoundsExceeded { .. }), "{err}");
+    assert_eq!(tries, DEFAULT_MRTR_MAX_ROUNDS);
+  }
+
+  #[tokio::test]
+  async fn a_server_asking_for_nothing_or_for_the_model_is_not_tried_again() {
+    let mut tries = 0;
+    let err = rounds(&nobody(), |_, _| {
+      tries += 1;
+      async { Ok(Round::<()>::Asks(InputRequiredResult::new(None, None))) }
+    })
+    .await
+    .expect_err("asked for nothing");
+    assert!(matches!(err, ServiceError::UnexpectedResponse), "{err}");
+    assert_eq!(tries, 1);
+
+    let sampling = serde_json::json!({ "think": { "method": "sampling/createMessage", "params": {
+      "messages": [], "maxTokens": 1,
+    }}});
+    let err = rounds(&nobody(), |_, _| {
+      let round = asks(sampling.clone(), None);
+      async move { Ok(round) }
+    })
+    .await
+    .expect_err("not lent the model");
+    assert!(err.to_string().contains("other than a form"), "{err}");
   }
 }

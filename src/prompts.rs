@@ -17,14 +17,16 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rig_core::completion::Message;
 use rig_core::message::{AssistantContent, AssistantMessage, UserContent};
+use rmcp::ServiceError;
 use rmcp::model::{
-  ContentBlock, GetPromptRequestParams, Prompt, PromptArgument, PromptMessage, ResourceContents, Role,
+  ContentBlock, GetPromptRequestParams, GetPromptResponse, Prompt, PromptArgument, PromptMessage, ResourceContents,
+  Role,
 };
 use rmcp::service::ServerSink;
 use serde_json::{Map, Value};
 use std::time::Duration;
 
-use crate::elicit::Form;
+use crate::elicit::{Asker, Form, Round, rounds};
 use crate::modal::Host;
 use crate::resources::{bounded, line, one_line};
 
@@ -95,9 +97,25 @@ impl Asking {
     if !given.is_empty() {
       asked = asked.with_arguments(given);
     }
-    let written = bounded(self.timeout, self.peer.get_prompt(asked))
-      .await
-      .map_err(|err| format!("{command}: {err}"))?;
+    // What it asks before it will write the prompt out is put to the user
+    // the way its arguments were. Each try is given its own time, as the
+    // user filling in a form is not the server being slow.
+    let asker = Asker::new(&self.server, host.clone());
+    let written = rounds(&asker, |answers, state| {
+      let mut asked = asked.clone();
+      asked.input_responses = answers;
+      asked.request_state = state;
+      let written = bounded(self.timeout, self.peer.get_prompt_once(asked));
+      async move {
+        match written.await? {
+          GetPromptResponse::Complete(written) => Ok(Round::Done(written)),
+          GetPromptResponse::InputRequired(asked) => Ok(Round::Asks(asked)),
+          _ => Err(ServiceError::UnexpectedResponse),
+        }
+      }
+    })
+    .await
+    .map_err(|err| format!("{command}: {err}"))?;
     let messages = messages(written.messages, &self.server, vision);
     match messages.is_empty() {
       true => Err(format!("{command}: the server wrote nothing out")),

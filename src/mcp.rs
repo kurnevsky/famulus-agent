@@ -229,6 +229,8 @@ struct Offer {
   timeout: Option<u64>,
   /// What its calls hear of how far along they are.
   progress: crate::call::Progress,
+  /// Who answers what it asks before it will go on.
+  asker: crate::elicit::Asker,
   /// What it has to read, for a server that said it has resources as it came
   /// up — whether or not it could list them then.
   resources: Option<crate::resources::ServerResources>,
@@ -349,15 +351,22 @@ impl Catalog {
     self.offers().iter().any(|offer| offer.resources.is_some())
   }
 
-  /// The server called `named`, if it is one with resources, and how long
-  /// a request to it may take.
+  /// The server called `named`, if it is one with resources, how long a
+  /// request to it may take, and who answers what it asks before it will.
   #[cfg(feature = "mcp")]
-  pub fn resource_peer(&self, named: &str) -> Option<(rmcp::service::ServerSink, Option<std::time::Duration>)> {
+  pub fn resource_peer(
+    &self,
+    named: &str,
+  ) -> Option<(
+    rmcp::service::ServerSink,
+    Option<std::time::Duration>,
+    crate::elicit::Asker,
+  )> {
     self
       .offers()
       .iter()
       .find(|offer| offer.server == named && offer.resources.is_some())
-      .map(|offer| (offer.peer.clone(), call_timeout(offer.timeout)))
+      .map(|offer| (offer.peer.clone(), call_timeout(offer.timeout), offer.asker.clone()))
   }
 
   /// Every prompt the servers offer, as the `/` popup offers it: its
@@ -568,6 +577,7 @@ impl Catalog {
               offer.peer.clone(),
               call_timeout(offer.timeout),
               offer.progress.clone(),
+              offer.asker.clone(),
             )
           })
           .collect(),
@@ -622,6 +632,7 @@ impl Catalog {
     peer: rmcp::service::ServerSink,
     timeout: Option<u64>,
     progress: crate::call::Progress,
+    asker: crate::elicit::Asker,
   ) -> Option<Vec<String>> {
     let before = {
       let mut offers = self.offers();
@@ -630,6 +641,7 @@ impl Catalog {
           old.peer = peer;
           old.timeout = timeout;
           old.progress = progress;
+          old.asker = asker;
           Some(std::mem::replace(&mut old.tools, tools))
         }
         None => {
@@ -639,6 +651,7 @@ impl Catalog {
             peer,
             timeout,
             progress,
+            asker,
             resources: None,
             prompts: None,
           });
@@ -1020,6 +1033,7 @@ impl Watch {
       peer.clone(),
       self.table.timeout,
       self.progress.clone(),
+      self.asker(),
     );
     match offered {
       None => {

@@ -557,7 +557,9 @@ says which came and went.
 
 A server may stop in the middle of one of its tool calls to ask you something
 ([elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation)).
-The form it sends is put up as the same dialog `ask` draws, under the server's
+On the protocol's 2026-07-28 version it answers the call with the form
+instead, and the call is made again with what you said; there a prompt or a
+resource read can ask too. Either way, the form it sends is put up as the same dialog `ask` draws, under the server's
 name — `╭ weather is asking ─╮` — with its message on top and one tab per field:
 text and numbers are typed, a boolean is `Yes` or `No`, and an enum is a list
 to pick from, or tick boxes in when it takes several. Nothing is sent until it
@@ -566,8 +568,10 @@ left blank, is said above the form, which stays where it was to be put right.
 
 `Esc` is a cancel and the submit tab's `Cancel` a decline, which the protocol
 tells apart; a run aborted while the form is up cancels it too. A server that
-wants you sent to a URL is declined. The wait counts against the tool's
-`timeout`, so a server that asks is one worth giving a longer one.
+wants you sent to a URL is declined. On older versions of the protocol the
+wait counts against the tool's `timeout`, so a server that asks is one worth
+giving a longer one; on 2026-07-28 each try has a `timeout` of its own, and
+the time you take over the form is not part of it.
 
 MCP is a feature, on by default:
 

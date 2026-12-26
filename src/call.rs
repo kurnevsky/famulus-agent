@@ -10,6 +10,11 @@
 //! take is counted from the last thing heard from the server, not from when
 //! the call was made, so a long job that keeps saying how far along it is
 //! runs to the end.
+//!
+//! A server that needs something from the user before it can go on may
+//! answer with that instead, and is sent the call again with what they said.
+//! Each try is a request of its own, with its own token and its own time:
+//! the user taking their time over a form is not the server going quiet.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -24,6 +29,7 @@ use rmcp::model::{
 };
 use rmcp::service::{PeerRequestOptions, ServerSink};
 
+use crate::elicit::{Asker, Round, rounds};
 use crate::tools::Output;
 
 // ---------------------------------------------------------------- progress
@@ -152,6 +158,7 @@ pub fn tool(
   peer: ServerSink,
   timeout: Option<Duration>,
   progress: Progress,
+  asker: Asker,
 ) -> Option<DynamicTool> {
   let name = tool.name.to_string();
   let description = tool.description.as_deref().unwrap_or_default().to_string();
@@ -160,7 +167,7 @@ pub fn tool(
     description,
     tool.schema_as_json_value(),
     move |context: &mut ToolContext, args: serde_json::Value| {
-      let (name, peer, progress) = (name.clone(), peer.clone(), progress.clone());
+      let (name, peer, progress, asker) = (name.clone(), peer.clone(), progress.clone(), asker.clone());
       let sink = context.scope::<Output>().map(|output| (*output).clone());
       Box::pin(async move {
         let mut params = CallToolRequestParams::new(name.clone());
@@ -175,9 +182,14 @@ pub fn tool(
             )));
           }
         }
-        let result = call(&peer, params, timeout, &progress, sink)
-          .await
-          .map_err(|err| failed(&name, err))?;
+        let result = rounds(&asker, |answers, state| {
+          let mut params = params.clone();
+          params.input_responses = answers;
+          params.request_state = state;
+          call(&peer, params, timeout, &progress, sink.clone())
+        })
+        .await
+        .map_err(|err| failed(&name, err))?;
         let output = answer(&result)?;
         match result.is_error == Some(true) {
           true => Err(
@@ -202,16 +214,17 @@ fn failed(name: &str, err: ServiceError) -> ToolExecutionError {
   }
 }
 
-/// Ask the server to run the tool, and wait for it to say what came of it:
-/// for up to `timeout` after the last word from it, whether the call going
-/// out or a note on how far along it is. Its notes go to `sink`.
+/// Ask the server to run the tool, and wait for it to say what came of it —
+/// or what it wants first: for up to `timeout` after the last word from it,
+/// whether the call going out or a note on how far along it is. Its notes go
+/// to `sink`.
 async fn call(
   peer: &ServerSink,
   params: CallToolRequestParams,
   timeout: Option<Duration>,
   progress: &Progress,
   sink: Option<Output>,
-) -> Result<CallToolResult, ServiceError> {
+) -> Result<Round<CallToolResult>, ServiceError> {
   let options = match timeout {
     Some(limit) => PeerRequestOptions::with_timeout(limit).reset_timeout_on_progress(),
     None => PeerRequestOptions::no_options(),
@@ -222,7 +235,8 @@ async fn call(
   let handle = crate::resources::bounded(timeout, peer.send_cancellable_request(request, options)).await?;
   let _listening = sink.map(|sink| progress.listen(handle.progress_token.clone(), sink));
   match handle.await_response().await? {
-    ServerResult::CallToolResult(result) => Ok(result),
+    ServerResult::CallToolResult(result) => Ok(Round::Done(result)),
+    ServerResult::InputRequiredResult(asked) => Ok(Round::Asks(asked)),
     _ => Err(ServiceError::UnexpectedResponse),
   }
 }
@@ -501,8 +515,10 @@ mod tests {
       &progress,
       Some(sink),
     )
-    .await
-    .expect("answered in the end");
+    .await;
+    let Ok(Round::Done(result)) = result else {
+      panic!("answered in the end");
+    };
     assert_eq!(texts_of(&result), ["done"]);
     assert_eq!(
       *lines.lock().unwrap(),
